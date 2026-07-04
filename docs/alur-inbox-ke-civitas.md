@@ -121,7 +121,7 @@ Inbox **hanya** dibuat saat admin akademik mengambil aksi konfirmasi atau penola
 **Efek samping selain inbox:**
 
 - Setujui → `kbm_badal.status` diubah menjadi `"on"`; **2 inbox** dikirim (ke pengajar asli dan pengganti)
-- Tolak → baris `kbm` dihapus
+- Tolak → baris `kbm` dihapus (detail lengkap di bagian [Perlakuan Data Saat Badal Ditolak](#perlakuan-data-saat-badal-ditolak-admin))
 
 ### Konteks sebelum inbox (tidak membuat inbox)
 
@@ -292,6 +292,116 @@ sequenceDiagram
 
 ---
 
+## Perlakuan Data Saat Badal Ditolak Admin
+
+Penolakan badal diproses lewat route `GET badal/delete_badal_by_id_kbm/{id_kbm}` → `Badal::delete_badal_by_id_kbm()` → `Akademik_model::delete_badal_by_id_kbm()`.
+
+**File:** `application/models/Akademik_model.php`
+
+```php
+public function delete_badal_by_id_kbm($id)
+{
+    $this->db->from("kbm");
+    $this->db->where("id_kbm", $id);
+    $badal = $this->db->get()->row_array();
+
+    $inbox = "Pengajuan badal Anda untuk kelas {$badal['peserta']} pada {$badal['hari']} "
+           . date('d-M-Y', strtotime($badal['tgl'])) . " Pukul {$badal['jam']} tidak disetujui. "
+           . "Silahkan menghubungi bagian akademik";
+
+    $this->add_inbox($badal['nip'], "Badal", $inbox);
+
+    $this->db->where("id_kbm", $id);
+    $this->db->delete("kbm");
+}
+```
+
+### Data saat badal direquest (sebelum admin bertindak)
+
+Saat KPQ mengajukan badal (`Akademik_model::add_badal()`), sistem menulis **2 baris**:
+
+| Tabel | Isi penting |
+|-------|-------------|
+| `kbm` | Jadwal KBM dengan `keterangan = "badal"`, `nip` = pengajar asli, tanggal/jam/kelas |
+| `kbm_badal` | `status = "konfirm"`, `nip_badal` = pengganti, `catatan`, `rekap = 0` |
+
+Pengajuan ini muncul di halaman **Konfirmasi Badal** karena query `get_konfirmasi_badal()` mengambil view `jadwal_badal` dengan kondisi `status <> "on"`.
+
+### Urutan proses saat admin menolak
+
+```mermaid
+flowchart TD
+    A[Admin klik tolak di Konfirmasi Badal] --> B[Baca data dari tabel kbm]
+    B --> C[Kirim inbox ke pengajar asli]
+    C --> D[DELETE baris kbm]
+    D --> E[Selesai — tidak ada update lain di kode PHP]
+```
+
+| Langkah | Aksi | Keterangan |
+|-------|------|------------|
+| 1 | Baca `kbm` | Data diambil **sebelum** dihapus, untuk isi inbox |
+| 2 | Insert `inbox` | Hanya ke **pengajar asli** (`$badal['nip']`); pengganti **tidak** dapat inbox |
+| 3 | Delete `kbm` | Hard delete — baris pengajuan badal dihapus permanen |
+
+Tidak ada langkah lain: tidak ada soft delete, tidak ada kolom status `"ditolak"`, dan tidak ada perubahan ke tabel `kelas` / `jadwal`.
+
+### Perbandingan: ditolak vs disetujui
+
+| Aspek | Ditolak | Disetujui (`konfirm_badal`) |
+|-------|---------|------------------------------|
+| Tabel `kbm` | **Dihapus** | **Tetap ada** |
+| Tabel `kbm_badal` | Tidak di-update/dihapus di kode PHP | `status` → `"on"` |
+| Inbox pengajar asli | Ya (penolakan) | Ya (persetujuan) |
+| Inbox pengganti | Tidak | Ya |
+| Muncul di Jadwal Badal | Tidak | Ya (`status = "on"`) |
+| Data `kelas` / `jadwal` | Tidak berubah | Tidak berubah |
+
+### Dampak setelah ditolak
+
+**Yang hilang / tidak terlihat lagi**
+
+- Pengajuan badal hilang dari daftar **Konfirmasi Badal** (karena baris `kbm` sudah tidak ada; view `jadwal_badal` ikut tidak menampilkan entri tersebut).
+- Badal tidak masuk **Jadwal Badal** (hanya menampilkan `status = "on"`).
+- Tidak masuk rekap badal yang sudah disetujui.
+
+**Yang tidak berubah**
+
+- Data `kelas`, `jadwal`, dan `peserta` tetap utuh.
+- Pengajar asli **tetap bertanggung jawab** mengajar sesuai jadwal asli — tidak ada pengganti resmi.
+
+**Yang ditambahkan**
+
+- Satu baris baru di tabel `inbox` untuk pengajar asli (judul `"Badal"`, isi pesan penolakan).
+
+**Kemungkinan pengajuan ulang**
+
+Setelah `kbm` dihapus, pengecekan duplikat di `Kelas::add_badal()` tidak lagi menemukan baris lama:
+
+```php
+$data = $this->Main_model->get_one("kbm", [
+    "tgl" => $tgl,
+    "nip" => $id,
+    "id_jadwal" => $id_jadwal
+]);
+```
+
+KPQ **bisa mengajukan badal lagi** untuk slot tanggal/jadwal yang sama.
+
+### Catatan teknis: tabel `kbm_badal`
+
+Kode PHP **hanya** menghapus `kbm`. Baris `kbm_badal` **tidak** dihapus atau di-update secara eksplisit.
+
+- Jika database punya **foreign key CASCADE** dari `kbm_badal` → `kbm`, baris `kbm_badal` ikut terhapus otomatis.
+- Jika **tidak** ada CASCADE, bisa tersisa **orphan record** di `kbm_badal` (meski tidak tampil di UI karena view `jadwal_badal` bergantung pada `kbm`).
+
+Skema database lengkap tidak ada di repo ini — perilaku `kbm_badal` saat penolakan perlu dicek langsung di MySQL (constraint dan definisi view `jadwal_badal`).
+
+### Ringkas
+
+Penolakan badal = **hard delete pengajuan** (`kbm` dihapus) + **notifikasi inbox ke pengajar asli**. Tidak ada status `"ditolak"` — datanya dianggap dibatalkan/hilang. Kelas dan jadwal asli tidak disentuh; pengganti tidak dinotifikasi.
+
+---
+
 ## Referensi Civitas Lain (Bukan Inbox)
 
 Beberapa referensi ke Civitas **tidak** melalui tabel inbox:
@@ -321,5 +431,6 @@ Beberapa referensi ke Civitas **tidak** melalui tabel inbox:
 1. **Kapan inbox dikirim:** Hanya saat admin akademik menyetujui atau menolak **waiting list privat** atau **pengajuan badal** — secara sinkron lewat HTTP request, bukan background job.
 2. **Judul inbox:** Hanya dua nilai — `"Waiting List"` dan `"Badal"`.
 3. **Isi inbox:** Teks bahasa Indonesia dengan data dinamis (nama peserta, jadwal, nama KPQ) dan link relatif ke halaman Civitas (`kelas`, `kelas/wl`, `kelas/badal`).
+4. **Badal ditolak:** Baris `kbm` dihapus (hard delete), inbox dikirim ke pengajar asli saja; `kelas`/`jadwal` tidak berubah; KPQ bisa mengajukan ulang.
 
 Untuk mengetahui bagaimana inbox **ditampilkan** atau **ditandai sudah dibaca** di Civitas, perlu dianalisis repo aplikasi Civitas atau skema database lengkap tabel `inbox`.
